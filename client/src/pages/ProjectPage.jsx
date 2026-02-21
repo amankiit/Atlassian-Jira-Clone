@@ -9,6 +9,69 @@ import { CalendarIcon, ClockIcon, CommentIcon, FilterIcon, IssueTypeIcon } from 
 const STATUS_COLUMNS = ['To Do', 'In Progress', 'In Review', 'Done'];
 const ISSUE_TYPES = ['Story', 'Task', 'Bug', 'Epic', 'Sub-task'];
 const PRIORITIES = ['Highest', 'High', 'Medium', 'Low', 'Lowest'];
+const PRIORITY_WEIGHT = { Highest: 5, High: 4, Medium: 3, Low: 2, Lowest: 1 };
+
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+const toTimestamp = (value) => {
+  if (!value) {
+    return null;
+  }
+
+  return new Date(value).getTime();
+};
+
+const compareIssuesBySmartRank = (a, b) => {
+  const priorityDelta = (PRIORITY_WEIGHT[b.priority] || 0) - (PRIORITY_WEIGHT[a.priority] || 0);
+  if (priorityDelta !== 0) {
+    return priorityDelta;
+  }
+
+  const dueA = toTimestamp(a.dueDate) ?? Number.POSITIVE_INFINITY;
+  const dueB = toTimestamp(b.dueDate) ?? Number.POSITIVE_INFINITY;
+  if (dueA !== dueB) {
+    return dueA - dueB;
+  }
+
+  const staleA = toTimestamp(a.updatedAt) ?? Date.now();
+  const staleB = toTimestamp(b.updatedAt) ?? Date.now();
+  return staleA - staleB;
+};
+
+const analyzeIssueRisk = (issue, now = Date.now()) => {
+  let score = 0;
+  const tags = [];
+
+  const dueDateTime = toTimestamp(issue.dueDate);
+  if (dueDateTime && issue.status !== 'Done' && dueDateTime < now) {
+    score += 4;
+    tags.push('Overdue');
+  }
+
+  if (!issue.assignee) {
+    score += 2;
+    tags.push('Unassigned');
+  }
+
+  const updatedAt = toTimestamp(issue.updatedAt);
+  const staleDays = updatedAt ? Math.floor((now - updatedAt) / (24 * 60 * 60 * 1000)) : 0;
+  if (issue.status === 'In Progress' && staleDays >= 3) {
+    score += 3;
+    tags.push(`Stale ${staleDays}d`);
+  }
+
+  if (issue.priority === 'Highest' || issue.priority === 'High') {
+    score += 2;
+    tags.push(issue.priority);
+  }
+
+  if ((issue.commentsCount || 0) === 0 && staleDays >= 5) {
+    score += 1;
+    tags.push('No discussion');
+  }
+
+  return { score, tags, staleDays };
+};
 
 const initialIssueForm = {
   title: '',
@@ -536,6 +599,50 @@ const QuickCreateModal = ({ open, onClose, members, onSubmit, loading, canEdit }
   );
 };
 
+const StandupModal = ({ open, onClose, summary, onCopy, copyLabel }) => {
+  useEffect(() => {
+    if (!open) {
+      return undefined;
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) {
+    return null;
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card standup-modal" onClick={(event) => event.stopPropagation()}>
+        <div className="modal-header">
+          <h3>Smart Standup Builder</h3>
+          <button type="button" className="ghost-btn" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        <p className="standup-subtitle">Auto-generated from live board activity and issue risk signals.</p>
+        <pre className="standup-output">{summary}</pre>
+        <div className="quick-create-actions">
+          <button type="button" className="ghost-btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="primary-btn" onClick={onCopy}>
+            {copyLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const IssueModal = ({
   issue,
   onClose,
@@ -862,6 +969,10 @@ const ProjectPage = () => {
   const [showFilters, setShowFilters] = useState(false);
   const [statusFilter, setStatusFilter] = useState('');
   const [assigneeFilter, setAssigneeFilter] = useState('');
+  const [focusMode, setFocusMode] = useState(false);
+  const [smartSort, setSmartSort] = useState(true);
+  const [isStandupOpen, setIsStandupOpen] = useState(false);
+  const [standupCopyLabel, setStandupCopyLabel] = useState('Copy standup');
 
   const [loading, setLoading] = useState(true);
   const [issueCreating, setIssueCreating] = useState(false);
@@ -1002,10 +1113,30 @@ const ProjectPage = () => {
 
       const matchesStatus = statusFilter ? issue.status === statusFilter : true;
       const matchesAssignee = assigneeFilter ? issue.assignee?._id === assigneeFilter : true;
+      const matchesFocusMode = focusMode
+        ? issue.status !== 'Done' && !['Low', 'Lowest'].includes(issue.priority)
+        : true;
 
-      return inScope && matches && matchesStatus && matchesAssignee;
+      return inScope && matches && matchesStatus && matchesAssignee && matchesFocusMode;
     });
-  }, [issues, activeSprint, search, statusFilter, assigneeFilter]);
+  }, [issues, activeSprint, search, statusFilter, assigneeFilter, focusMode]);
+
+  const sortedBoardIssues = useMemo(() => {
+    if (!smartSort) {
+      return boardIssues;
+    }
+
+    return [...boardIssues].sort(compareIssuesBySmartRank);
+  }, [boardIssues, smartSort]);
+
+  const boardIssuesByStatus = useMemo(
+    () =>
+      STATUS_COLUMNS.reduce((acc, status) => {
+        acc[status] = sortedBoardIssues.filter((issue) => issue.status === status);
+        return acc;
+      }, {}),
+    [sortedBoardIssues]
+  );
 
   const backlogIssues = useMemo(() => issues.filter((issue) => !issue.sprint), [issues]);
 
@@ -1287,8 +1418,8 @@ const ProjectPage = () => {
   );
 
   const activeFilterCount = useMemo(
-    () => [Boolean(search), Boolean(statusFilter), Boolean(assigneeFilter)].filter(Boolean).length,
-    [search, statusFilter, assigneeFilter]
+    () => [Boolean(search), Boolean(statusFilter), Boolean(assigneeFilter), focusMode].filter(Boolean).length,
+    [search, statusFilter, assigneeFilter, focusMode]
   );
 
   const dashboardStats = useMemo(() => {
@@ -1336,6 +1467,122 @@ const ProjectPage = () => {
       byPriority
     };
   }, [issues, boardCounts, activeSprint, activities]);
+
+  const focusQueue = useMemo(
+    () =>
+      issues
+        .filter((issue) => issue.status !== 'Done')
+        .sort(compareIssuesBySmartRank)
+        .slice(0, 6),
+    [issues]
+  );
+
+  const riskRadar = useMemo(() => {
+    const now = Date.now();
+    const scored = issues
+      .filter((issue) => issue.status !== 'Done')
+      .map((issue) => {
+        const risk = analyzeIssueRisk(issue, now);
+        return { ...issue, risk };
+      })
+      .sort((a, b) => b.risk.score - a.risk.score || compareIssuesBySmartRank(a, b));
+
+    const criticalCount = scored.filter((issue) => issue.risk.score >= 6).length;
+    const warningCount = scored.filter((issue) => issue.risk.score >= 3 && issue.risk.score < 6).length;
+
+    return {
+      criticalCount,
+      warningCount,
+      top: scored.slice(0, 6)
+    };
+  }, [issues]);
+
+  const sprintForecast = useMemo(() => {
+    if (!activeSprint) {
+      return {
+        hasActiveSprint: false
+      };
+    }
+
+    const now = Date.now();
+    const activeIssues = issues.filter((issue) => issue.sprint?._id === activeSprint._id);
+    const remaining = activeIssues.filter((issue) => issue.status !== 'Done').length;
+    const completedRecently = activities.filter(
+      (activity) =>
+        activity.actionType === 'status_changed' &&
+        activity.toStatus === 'Done' &&
+        now - new Date(activity.createdAt).getTime() <= 14 * 24 * 60 * 60 * 1000
+    ).length;
+
+    const velocityPerDay = completedRecently / 14;
+    const daysToFinish = velocityPerDay > 0 ? remaining / velocityPerDay : null;
+    const projectedEndDate = daysToFinish ? new Date(now + daysToFinish * 24 * 60 * 60 * 1000) : null;
+    const confidence = clamp(Math.round(35 + completedRecently * 4 - remaining * 2), 20, 96);
+
+    return {
+      hasActiveSprint: true,
+      sprintName: activeSprint.name,
+      remaining,
+      completedRecently,
+      velocityPerDay,
+      daysToFinish,
+      projectedEndDate,
+      confidence
+    };
+  }, [activeSprint, issues, activities]);
+
+  const standupSummary = useMemo(() => {
+    const now = Date.now();
+    const dayWindow = 24 * 60 * 60 * 1000;
+    const recentDone = activities
+      .filter(
+        (activity) =>
+          activity.actionType === 'status_changed' &&
+          activity.toStatus === 'Done' &&
+          now - new Date(activity.createdAt).getTime() <= dayWindow
+      )
+      .slice(0, 6);
+    const inProgressTouched = issues
+      .filter((issue) => issue.status === 'In Progress' && now - new Date(issue.updatedAt).getTime() <= dayWindow)
+      .sort(compareIssuesBySmartRank)
+      .slice(0, 6);
+    const blockers = riskRadar.top.filter((issue) => issue.risk.score >= 5).slice(0, 5);
+
+    const lines = [`Standup Update - ${new Date().toLocaleDateString()}`, '', 'Done (last 24h):'];
+
+    if (recentDone.length === 0) {
+      lines.push('- No issues moved to Done in the last 24h.');
+    } else {
+      recentDone.forEach((item) => {
+        lines.push(`- ${item.issueKey}: ${item.issueTitle}`);
+      });
+    }
+
+    lines.push('', 'In Progress:');
+    if (inProgressTouched.length === 0) {
+      lines.push('- No active tasks touched in the last 24h.');
+    } else {
+      inProgressTouched.forEach((issue) => {
+        lines.push(`- ${issue.key}: ${issue.title}`);
+      });
+    }
+
+    lines.push('', 'Blockers / Risks:');
+    if (blockers.length === 0) {
+      lines.push('- No blockers detected by risk radar.');
+    } else {
+      blockers.forEach((issue) => {
+        lines.push(`- ${issue.key}: ${issue.risk.tags.join(', ')}`);
+      });
+    }
+
+    lines.push('');
+    lines.push(
+      `Forecast: ${sprintForecast.hasActiveSprint ? `${sprintForecast.remaining} issues remaining in ${sprintForecast.sprintName}` : 'No active sprint'}`
+    );
+
+    return lines.join('\n');
+  }, [activities, issues, riskRadar.top, sprintForecast]);
 
   const activityHeadline = (activity) => {
     const actorName = activity.actor?.name || activity.actor?.email || 'Someone';
@@ -1395,6 +1642,17 @@ const ProjectPage = () => {
     }
 
     return 'Update';
+  };
+
+  const copyStandupToClipboard = async () => {
+    try {
+      await navigator.clipboard.writeText(standupSummary);
+      setStandupCopyLabel('Copied');
+      window.setTimeout(() => setStandupCopyLabel('Copy standup'), 1800);
+    } catch {
+      setStandupCopyLabel('Copy failed');
+      window.setTimeout(() => setStandupCopyLabel('Copy standup'), 1800);
+    }
   };
 
   if (loading) {
@@ -1464,10 +1722,24 @@ const ProjectPage = () => {
               </div>
             </div>
             <div className="board-toolbar-right">
-              <span className="board-count-pill">{boardIssues.length} visible issues</span>
+              <span className="board-count-pill">{sortedBoardIssues.length} visible issues</span>
               {activeFilterCount > 0 ? (
                 <span className="board-filter-pill">{activeFilterCount} active filters</span>
               ) : null}
+              <button
+                type="button"
+                className={`ghost-btn ${focusMode ? 'is-active' : ''}`}
+                onClick={() => setFocusMode((prev) => !prev)}
+              >
+                Focus mode
+              </button>
+              <button
+                type="button"
+                className={`ghost-btn ${smartSort ? 'is-active' : ''}`}
+                onClick={() => setSmartSort((prev) => !prev)}
+              >
+                Smart sort
+              </button>
               <button
                 type="button"
                 className={`ghost-btn ${showFilters ? 'is-active' : ''}`}
@@ -1484,6 +1756,7 @@ const ProjectPage = () => {
                   setSearch('');
                   setStatusFilter('');
                   setAssigneeFilter('');
+                  setFocusMode(false);
                 }}
               >
                 Clear all
@@ -1532,7 +1805,7 @@ const ProjectPage = () => {
 
           <div className="board-columns">
             {STATUS_COLUMNS.map((status) => {
-              const columnIssues = boardIssues.filter((issue) => issue.status === status);
+              const columnIssues = boardIssuesByStatus[status] || [];
 
               return (
                 <div
@@ -1689,34 +1962,46 @@ const ProjectPage = () => {
             <section className="card dashboard-table activity-timeline-panel">
               <div className="dashboard-table-head">
                 <h3>Activity timeline</h3>
-                <div className="activity-filter-tabs">
+                <div className="dashboard-table-actions">
+                  <div className="activity-filter-tabs">
+                    <button
+                      type="button"
+                      className={`activity-filter-tab ${activityFilter === 'all' ? 'active' : ''}`}
+                      onClick={() => setActivityFilter('all')}
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      className={`activity-filter-tab ${activityFilter === 'status' ? 'active' : ''}`}
+                      onClick={() => setActivityFilter('status')}
+                    >
+                      Status
+                    </button>
+                    <button
+                      type="button"
+                      className={`activity-filter-tab ${activityFilter === 'updates' ? 'active' : ''}`}
+                      onClick={() => setActivityFilter('updates')}
+                    >
+                      Updates
+                    </button>
+                    <button
+                      type="button"
+                      className={`activity-filter-tab ${activityFilter === 'comments' ? 'active' : ''}`}
+                      onClick={() => setActivityFilter('comments')}
+                    >
+                      Comments
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    className={`activity-filter-tab ${activityFilter === 'all' ? 'active' : ''}`}
-                    onClick={() => setActivityFilter('all')}
+                    className="ghost-btn"
+                    onClick={() => {
+                      setStandupCopyLabel('Copy standup');
+                      setIsStandupOpen(true);
+                    }}
                   >
-                    All
-                  </button>
-                  <button
-                    type="button"
-                    className={`activity-filter-tab ${activityFilter === 'status' ? 'active' : ''}`}
-                    onClick={() => setActivityFilter('status')}
-                  >
-                    Status
-                  </button>
-                  <button
-                    type="button"
-                    className={`activity-filter-tab ${activityFilter === 'updates' ? 'active' : ''}`}
-                    onClick={() => setActivityFilter('updates')}
-                  >
-                    Updates
-                  </button>
-                  <button
-                    type="button"
-                    className={`activity-filter-tab ${activityFilter === 'comments' ? 'active' : ''}`}
-                    onClick={() => setActivityFilter('comments')}
-                  >
-                    Comments
+                    Generate standup
                   </button>
                 </div>
               </div>
@@ -1758,6 +2043,100 @@ const ProjectPage = () => {
               ) : null}
             </section>
           </div>
+
+          <div className="innovation-grid">
+            <section className="card innovation-panel">
+              <div className="innovation-head">
+                <h3>Sprint forecaster</h3>
+                <span className="innovation-badge">Predictive</span>
+              </div>
+              {!sprintForecast.hasActiveSprint ? (
+                <p className="empty-hint">Start a sprint to unlock completion forecasting and confidence.</p>
+              ) : (
+                <>
+                  <div className="innovation-kpis">
+                    <div>
+                      <span>Remaining work</span>
+                      <strong>{sprintForecast.remaining}</strong>
+                    </div>
+                    <div>
+                      <span>Throughput/day</span>
+                      <strong>{sprintForecast.velocityPerDay > 0 ? sprintForecast.velocityPerDay.toFixed(2) : '0.00'}</strong>
+                    </div>
+                    <div>
+                      <span>Projected finish</span>
+                      <strong>{sprintForecast.projectedEndDate ? toShortDate(sprintForecast.projectedEndDate) : 'Unknown'}</strong>
+                    </div>
+                    <div>
+                      <span>Confidence</span>
+                      <strong>{sprintForecast.confidence}%</strong>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => {
+                      setStandupCopyLabel('Copy standup');
+                      setIsStandupOpen(true);
+                    }}
+                  >
+                    Build standup update
+                  </button>
+                </>
+              )}
+            </section>
+
+            <section className="card innovation-panel">
+              <div className="innovation-head">
+                <h3>Risk radar</h3>
+                <span className="innovation-badge is-danger">{riskRadar.criticalCount} critical</span>
+              </div>
+              <p className="innovation-summary">
+                {riskRadar.warningCount} medium-risk issues detected by stale updates, overdue dates, and ownership gaps.
+              </p>
+              <div className="innovation-list">
+                {riskRadar.top.length === 0 ? <p className="empty-hint">No risks detected.</p> : null}
+                {riskRadar.top.map((issue) => (
+                  <article key={issue._id} className="innovation-row">
+                    <div>
+                      <strong>{issue.key}</strong>
+                      <p>{issue.title}</p>
+                      <div className="innovation-tags">
+                        {issue.risk.tags.slice(0, 3).map((tag) => (
+                          <span key={`${issue._id}-${tag}`}>{tag}</span>
+                        ))}
+                      </div>
+                    </div>
+                    <button type="button" className="ghost-btn" onClick={() => setSelectedIssue(normalizeIssue(issue))}>
+                      Open
+                    </button>
+                  </article>
+                ))}
+              </div>
+            </section>
+
+            <section className="card innovation-panel">
+              <div className="innovation-head">
+                <h3>Focus queue</h3>
+                <span className="innovation-badge is-neutral">Prioritized</span>
+              </div>
+              <p className="innovation-summary">Top tasks ranked by priority, deadline pressure, and freshness of updates.</p>
+              <div className="innovation-list">
+                {focusQueue.length === 0 ? <p className="empty-hint">No open work right now.</p> : null}
+                {focusQueue.map((issue) => (
+                  <article key={issue._id} className="innovation-row">
+                    <div>
+                      <strong>{issue.key}</strong>
+                      <p>{issue.title}</p>
+                    </div>
+                    <button type="button" className="ghost-btn" onClick={() => setSelectedIssue(issue)}>
+                      Open
+                    </button>
+                  </article>
+                ))}
+              </div>
+            </section>
+          </div>
         </section>
       ) : null}
 
@@ -1771,6 +2150,14 @@ const ProjectPage = () => {
           canManage={canManageMembers}
         />
       ) : null}
+
+      <StandupModal
+        open={isStandupOpen}
+        onClose={() => setIsStandupOpen(false)}
+        summary={standupSummary}
+        onCopy={copyStandupToClipboard}
+        copyLabel={standupCopyLabel}
+      />
 
       <QuickCreateModal
         open={isQuickCreateOpen}
