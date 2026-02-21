@@ -1,6 +1,12 @@
 # Jira Clone (MERN)
 
 A Jira-style project management application built with MongoDB, Express, React, and Node.js.
+<img width="1470" height="956" alt="Screenshot 2026-02-21 at 4 46 06 PM" src="https://github.com/user-attachments/assets/1c132488-5d7b-4b5f-ad0e-551c966d1a96" />
+<img width="1470" height="833" alt="Screenshot 2026-02-21 at 4 44 27 PM" src="https://github.com/user-attachments/assets/8d19bda9-cc28-4eaa-ac88-4ce806ffbdd4" />
+<img width="1470" height="833" alt="Screenshot 2026-02-21 at 4 44 50 PM" src="https://github.com/user-attachments/assets/980aaac9-8589-491f-a568-b4a0408388a7" />
+<img width="1470" height="834" alt="Screenshot 2026-02-21 at 4 44 59 PM" src="https://github.com/user-attachments/assets/8b07cee0-7e9c-4008-bd6a-20b512a12e3d" />
+
+
 
 ## Features Implemented
 
